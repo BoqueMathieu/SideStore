@@ -424,12 +424,23 @@ public extension InstalledApp
     
     class func fetchAppsForBackgroundRefresh(in context: NSManagedObjectContext) -> [InstalledApp]
     {
-        // Date 6 hours before now.
-        let date = Date().addingTimeInterval(-1 * 6 * 60 * 60)
+        // Only called when iOS wakes SideStore up for a background refresh.
+        AutoRefreshSettings.recordBackgroundWake()
+        BackupMirror.syncInBackground()
         
-        let predicate = NSPredicate(format: "(%K == YES) AND (%K < %@) AND (%K != %@) AND (%K == nil OR %K == NO OR %K == YES)",
+        return InstalledApp.fetchAppsDueForAutoRefresh(in: context)
+    }
+    
+    class func fetchAppsDueForAutoRefresh(in context: NSManagedObjectContext) -> [InstalledApp]
+    {
+        // Apps refreshed more than N days ago (user setting), plus apps close to expiring as a safety net.
+        let date = AutoRefreshSettings.refreshCutoffDate
+        let expirationDate = AutoRefreshSettings.expirationSafetyDate
+        
+        let predicate = NSPredicate(format: "(%K == YES) AND (%K < %@ OR %K < %@) AND (%K != %@) AND (%K == nil OR %K == NO OR %K == YES)",
                                     #keyPath(InstalledApp.isActive),
                                     #keyPath(InstalledApp.refreshedDate), date as NSDate,
+                                    #keyPath(InstalledApp.expirationDate), expirationDate as NSDate,
                                     #keyPath(InstalledApp.bundleIdentifier), StoreApp.altstoreAppID,
                                     #keyPath(InstalledApp.storeApp),
                                     #keyPath(InstalledApp.storeApp.isPledgeRequired),
@@ -440,7 +451,8 @@ public extension InstalledApp
                                              sortedBy: [NSSortDescriptor(keyPath: \InstalledApp.expirationDate, ascending: true)],
                                              in: context)
         
-        if let altStoreApp = InstalledApp.fetchAltStore(in: context), altStoreApp.refreshedDate < date
+        if let altStoreApp = InstalledApp.fetchAltStore(in: context),
+           altStoreApp.refreshedDate < date || altStoreApp.expirationDate < expirationDate
         {
             if let storeApp = altStoreApp.storeApp
             {
