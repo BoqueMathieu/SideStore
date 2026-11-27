@@ -19,9 +19,6 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: List Xcodes
-        run: ls /Applications | grep -i xcode || true
-
       - run: brew install ldid xcbeautify
 
       - name: Setup Xcode
@@ -44,7 +41,37 @@ jobs:
           name: build-logs
           path: build-logs.zip
 
+      - name: Make widget-free IPA (avoids extension provisioning errors in Sideloadly)
+        run: |
+          rm -rf nowidget && mkdir nowidget && cd nowidget
+          unzip -q ../SideStore.ipa
+          rm -rf Payload/SideStore.app/PlugIns
+          zip -qry ../SideStore-sans-widget.ipa Payload
+
+      - name: Verify IPAs
+        run: |
+          set -e
+          for ipa in SideStore.ipa SideStore-sans-widget.ipa; do
+            echo "=== $ipa ($(du -h "$ipa" | cut -f1)) ==="
+            rm -rf verify && mkdir verify
+            unzip -q "$ipa" -d verify
+            app=verify/Payload/SideStore.app
+            test -f "$app/Info.plist"
+            test -f "$app/SideStore"
+            file "$app/SideStore"
+            plutil -extract CFBundleIdentifier raw "$app/Info.plist"
+            plutil -extract CFBundleShortVersionString raw "$app/Info.plist"
+            plutil -extract UIBackgroundModes json -o - "$app/Info.plist"
+            ls "$app/PlugIns" 2>/dev/null || echo "no PlugIns"
+            ldid -e "$app/SideStore" | head -n 5
+            grep -c "Auto-Refresh & Diagnostic" "$app/SideStore"
+            grep -c "Sauvegardes hors de SideStore" "$app/SideStore"
+            grep -c "autoRefreshIntervalDays" "$app/SideStore"
+          done
+
       - uses: actions/upload-artifact@v4
         with:
           name: SideStore-ipa
-          path: SideStore.ipa
+          path: |
+            SideStore.ipa
+            SideStore-sans-widget.ipa
