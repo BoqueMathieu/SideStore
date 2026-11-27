@@ -1524,6 +1524,7 @@ private extension MyAppsViewController
                         try? app.managedObjectContext?.save()
                         
                         debugLog("Finished backing up app: \(app.bundleIdentifier)")
+                        BackupMirror.syncInBackground()
                     }
                     catch
                     {
