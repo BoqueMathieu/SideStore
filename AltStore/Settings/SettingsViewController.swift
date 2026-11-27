@@ -302,6 +302,14 @@ final class SettingsViewController: UITableViewController
         self.accountVerificationTask?.cancel()
     }
     
+    override func shouldPerformSegue(withIdentifier identifier: String, sender: Any?) -> Bool {
+        // The refresh attempts row now opens the SwiftUI Auto-Refresh screen from didSelectRowAt.
+        if identifier == "showRefreshAttempts" {
+            return false
+        }
+        return super.shouldPerformSegue(withIdentifier: identifier, sender: sender)
+    }
+    
     override func prepare(for segue: UIStoryboardSegue, sender: Any?) {
         if segue.identifier == "anisetteServers" || segue.identifier == "developerServices" || segue.identifier == "profileManagement" || segue.identifier == "certificateManagement" || segue.identifier == "diagnostics" {
             let controller = segue.destination
@@ -1030,6 +1038,13 @@ extension SettingsViewController
         }
         let cell = super.tableView(tableView, cellForRowAt: effectiveIndexPath)
         
+        if Section.allCases[indexPath.section] == .advancedSettings,
+           AdvancedSettingsRow.allCases[indexPath.row] == .refreshAttempts,
+           let titleLabel = cell.contentView.subviews.compactMap({ $0 as? UILabel }).first
+        {
+            titleLabel.text = NSLocalizedString("Auto-Refresh & Diagnostic", comment: "")
+        }
+        
         if Section.allCases[indexPath.section] == .account {
             if indexPath.row == 2 {
                 if let insetCell = cell as? InsetGroupTableViewCell {
@@ -1354,7 +1369,13 @@ extension SettingsViewController
                 vc.title = NSLocalizedString("User Customizations", comment: "")
                 self.prepare(for: UIStoryboardSegue(identifier: "diagnostics", source: self, destination: vc), sender: nil)
                 
-            case .refreshAttempts: break
+            case .refreshAttempts:
+                let autoRefreshView = AutoRefreshView()
+                let vc = UIHostingController(rootView: autoRefreshView)
+                vc.view.backgroundColor = .settingsBackground
+                vc.title = NSLocalizedString("Auto-Refresh", comment: "")
+                self.prepare(for: UIStoryboardSegue(identifier: "diagnostics", source: self, destination: vc), sender: nil)
+                self.tableView.deselectRow(at: indexPath, animated: true)
             }
         
         case .diagnostics:
