@@ -473,6 +473,29 @@ extension AppDelegate
         
         let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
         let installedApps = InstalledApp.fetchAppsForBackgroundRefresh(in: context)
+        
+        guard !installedApps.isEmpty else {
+            // Nothing due yet: not a failure, so no "There are no active sideloaded apps" entry in the history.
+            let candidates = InstalledApp.autoRefreshCandidates(in: context)
+            let formatter = DateFormatter()
+            formatter.dateStyle = .short
+            formatter.timeStyle = .short
+            var summary = formatter.string(from: Date()) + " : rien à rafraîchir"
+            context.performAndWait {
+                let next = candidates.filter { $0.app.isActive }
+                    .map { (name: $0.app.name, date: AutoRefreshSettings.nextDueDate(refreshedDate: $0.app.refreshedDate, expirationDate: $0.app.expirationDate)) }
+                    .min { $0.date < $1.date }
+                if let next = next
+                {
+                    summary += " · prochain : \(next.name) à partir du " + formatter.string(from: next.date)
+                }
+            }
+            AutoRefreshSettings.recordIdleWake(summary)
+            refreshAppsCompletionHandler(.success([:]))
+            return
+        }
+        
+        AutoRefreshSettings.recordIdleWake(nil)
         _ = try? AppManager.shared.backgroundRefresh(installedApps, completionHandler: refreshAppsCompletionHandler)
     }
 }
