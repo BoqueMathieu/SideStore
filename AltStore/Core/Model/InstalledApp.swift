@@ -433,43 +433,54 @@ public extension InstalledApp
     
     class func fetchAppsDueForAutoRefresh(in context: NSManagedObjectContext) -> [InstalledApp]
     {
-        // Apps refreshed more than N days ago (user setting), plus apps close to expiring as a safety net.
-        let date = AutoRefreshSettings.refreshCutoffDate
-        let expirationDate = AutoRefreshSettings.expirationSafetyDate
+        return InstalledApp.autoRefreshCandidates(in: context).filter { $0.exclusionReason == nil }.map { $0.app }
+    }
+    
+    /// Every installed app with the reason it is skipped by auto-refresh (nil = refreshed at the next wake).
+    /// Filtering is done in Swift (not with a Core Data predicate) so the diagnostic and the actual selection always agree.
+    class func autoRefreshCandidates(in context: NSManagedObjectContext) -> [(app: InstalledApp, exclusionReason: String?)]
+    {
+        var candidates: [(app: InstalledApp, exclusionReason: String?)] = []
         
-        let predicate = NSPredicate(format: "(%K == YES) AND (%K < %@ OR %K < %@) AND (%K != %@) AND (%K == nil OR %K == NO OR %K == YES)",
-                                    #keyPath(InstalledApp.isActive),
-                                    #keyPath(InstalledApp.refreshedDate), date as NSDate,
-                                    #keyPath(InstalledApp.expirationDate), expirationDate as NSDate,
-                                    #keyPath(InstalledApp.bundleIdentifier), StoreApp.altstoreAppID,
-                                    #keyPath(InstalledApp.storeApp),
-                                    #keyPath(InstalledApp.storeApp.isPledgeRequired),
-                                    #keyPath(InstalledApp.storeApp.isPledged)
-        )
-        
-        var installedApps = InstalledApp.all(satisfying: predicate,
-                                             sortedBy: [NSSortDescriptor(keyPath: \InstalledApp.expirationDate, ascending: true)],
-                                             in: context)
-        
-        if let altStoreApp = InstalledApp.fetchAltStore(in: context),
-           altStoreApp.refreshedDate < date || altStoreApp.expirationDate < expirationDate
-        {
-            if let storeApp = altStoreApp.storeApp
+        context.performAndWait {
+            let apps = InstalledApp.all(sortedBy: [NSSortDescriptor(keyPath: \InstalledApp.expirationDate, ascending: true)], in: context)
+            let formatter = DateFormatter()
+            formatter.dateStyle = .short
+            formatter.timeStyle = .short
+            
+            for app in apps
             {
-                if !storeApp.isPledgeRequired || storeApp.isPledged
+                let reason: String?
+                if !app.isActive
                 {
-                    // Only add AltStore if it's the public version OR if it's the beta and we're pledged to it.
-                    installedApps.append(altStoreApp)
+                    reason = "Marquée inactive par SideStore (limite des 3 apps) : elle n'est jamais rafraîchie. My Apps › appui long › Activer, ou activez « Disable App Limit » dans les réglages si vous utilisez Lara / SparseBox."
                 }
-            }
-            else
-            {
-                // No associated storeApp, so add it just to be safe.
-                installedApps.append(altStoreApp)
+                else if let storeApp = app.storeApp, storeApp.isPledgeRequired && !storeApp.isPledged
+                {
+                    reason = "Version bêta réservée aux soutiens Patreon : ignorée."
+                }
+                else if !AutoRefreshSettings.isDue(refreshedDate: app.refreshedDate, expirationDate: app.expirationDate)
+                {
+                    let next = AutoRefreshSettings.nextDueDate(refreshedDate: app.refreshedDate, expirationDate: app.expirationDate)
+                    reason = "Pas encore due : prochain refresh à partir du " + formatter.string(from: next) + "."
+                }
+                else
+                {
+                    reason = nil
+                }
+                
+                candidates.append((app, reason))
             }
         }
         
-        return installedApps
+        // Refresh SideStore last since it causes the app to quit.
+        let altStoreIndex = candidates.firstIndex { $0.app.bundleIdentifier == StoreApp.altstoreAppID }
+        if let index = altStoreIndex
+        {
+            candidates.append(candidates.remove(at: index))
+        }
+        
+        return candidates
     }
 }
 
