@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import UIKit
 import CoreData
 import UniformTypeIdentifiers
 import UserNotifications
@@ -55,6 +56,25 @@ enum AutoRefreshSettings
     static func isDue(refreshedDate: Date, expirationDate: Date) -> Bool
     {
         return refreshedDate < refreshCutoffDate || expirationDate < expirationSafetyDate
+    }
+    
+    static func nextDueDate(refreshedDate: Date, expirationDate: Date) -> Date
+    {
+        let byInterval = refreshedDate.addingTimeInterval(Double(intervalDays) * 24 * 60 * 60)
+        let byExpiration = expirationDate.addingTimeInterval(-expirationSafetyInterval)
+        return min(byInterval, byExpiration)
+    }
+    
+    private static let lastIdleWakeKey = "autoRefreshLastIdleWake"
+    
+    /// Summary of the last background wake where no app was due (not an error, so it is not logged as a failed refresh).
+    static var lastIdleWake: String? {
+        return UserDefaults.standard.string(forKey: lastIdleWakeKey)
+    }
+    
+    static func recordIdleWake(_ summary: String?)
+    {
+        UserDefaults.standard.set(summary, forKey: lastIdleWakeKey)
     }
 }
 
@@ -294,7 +314,10 @@ struct AutoRefreshAppRow: Identifiable
     let refreshedDate: Date
     let expirationDate: Date
     let backupDate: Date?
-    let isDue: Bool
+    let isActive: Bool
+    let exclusionReason: String?
+    
+    var isDue: Bool { exclusionReason == nil }
 }
 
 struct AutoRefreshAttemptRow: Identifiable
@@ -303,6 +326,11 @@ struct AutoRefreshAttemptRow: Identifiable
     let date: Date
     let isSuccess: Bool
     let errorDescription: String?
+    
+    // Older builds logged "nothing due" wakes as failures.
+    var isNothingToDo: Bool {
+        return !isSuccess && (errorDescription?.localizedCaseInsensitiveContains("no active sideloaded apps") ?? false)
+    }
 }
 
 @MainActor
@@ -349,9 +377,10 @@ final class AutoRefreshViewModel: ObservableObject
     func reloadApps()
     {
         let context = DatabaseManager.shared.viewContext
-        let installedApps = InstalledApp.fetchActiveApps(in: context).sorted { $0.expirationDate < $1.expirationDate }
+        let candidates = InstalledApp.autoRefreshCandidates(in: context)
         
-        self.apps = installedApps.map { app in
+        self.apps = candidates.map { candidate in
+            let app = candidate.app
             let backupURL = FileManager.default.backupDirectoryURL(for: app)
             let backupDate = backupURL.flatMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
             
@@ -361,7 +390,8 @@ final class AutoRefreshViewModel: ObservableObject
                                      refreshedDate: app.refreshedDate,
                                      expirationDate: app.expirationDate,
                                      backupDate: backupDate,
-                                     isDue: AutoRefreshSettings.isDue(refreshedDate: app.refreshedDate, expirationDate: app.expirationDate))
+                                     isActive: app.isActive,
+                                     exclusionReason: candidate.exclusionReason)
         }
     }
     
@@ -428,9 +458,14 @@ final class AutoRefreshViewModel: ObservableObject
         {
             let formatter = RelativeDateTimeFormatter()
             let isRecent = Date().timeIntervalSince(lastWake) < 48 * 60 * 60
+            var detail = formatter.localizedString(for: lastWake, relativeTo: Date()) + (isRecent ? "" : " : ouvrez SideStore plus souvent et ne le fermez pas depuis le sélecteur d'apps.")
+            if let idle = AutoRefreshSettings.lastIdleWake
+            {
+                detail += "\n" + idle
+            }
             checks.append(AutoRefreshCheck(id: "lastWake",
                                            title: "Dernier réveil par iOS",
-                                           detail: formatter.localizedString(for: lastWake, relativeTo: Date()) + (isRecent ? "" : " : ouvrez SideStore plus souvent et ne le fermez pas depuis le sélecteur d'apps."),
+                                           detail: detail,
                                            status: isRecent ? .ok : .warning))
         }
         else
@@ -441,11 +476,23 @@ final class AutoRefreshViewModel: ObservableObject
                                            status: .unknown))
         }
         
-        let expiringSoon = self.apps.filter { $0.expirationDate < Date().addingTimeInterval(24 * 60 * 60) }
+        let expiringSoon = self.apps.filter { $0.isActive && $0.expirationDate < Date().addingTimeInterval(24 * 60 * 60) }
         checks.append(AutoRefreshCheck(id: "expiration",
                                        title: "Expiration des apps",
                                        detail: expiringSoon.isEmpty ? "Aucune app n'expire dans les 24 h" : "Expire bientôt : " + expiringSoon.map { $0.name }.joined(separator: ", ") + ". Rafraîchissez-la manuellement (My Apps › Refresh All).",
                                        status: expiringSoon.isEmpty ? .ok : .error))
+        
+        let inactiveApps = self.apps.filter { !$0.isActive }
+        checks.append(AutoRefreshCheck(id: "inactive",
+                                       title: "Apps marquées inactives",
+                                       detail: inactiveApps.isEmpty ? "Aucune : toutes les apps sont suivies par l'auto-refresh" : inactiveApps.map { $0.name }.joined(separator: ", ") + " : jamais rafraîchies. My Apps › appui long › Activer, ou activez « Disable App Limit » (Lara / SparseBox).",
+                                       status: inactiveApps.isEmpty ? .ok : .error))
+        
+        let dueApps = self.apps.filter { $0.isDue }
+        checks.append(AutoRefreshCheck(id: "due",
+                                       title: "Apps rafraîchies au prochain réveil",
+                                       detail: dueApps.isEmpty ? "Aucune pour l'instant (voir la raison sous chaque app)" : dueApps.map { $0.name }.joined(separator: ", "),
+                                       status: .ok))
         
         checks.append(AutoRefreshCheck(id: "backupFolder",
                                        title: "Dossier de sauvegarde externe",
@@ -491,7 +538,8 @@ final class AutoRefreshViewModel: ObservableObject
         let installedApps = context.performAndWait { InstalledApp.fetchAppsDueForAutoRefresh(in: context) }
         
         guard !installedApps.isEmpty else {
-            self.message = "Aucune app à rafraîchir : toutes ont été rafraîchies il y a moins de \(self.intervalDays) jour(s). Réduisez temporairement l'intervalle pour forcer un test."
+            let reasons = self.apps.compactMap { app in app.exclusionReason.map { "• \(app.name) : \($0)" } }
+            self.message = "Aucune app à rafraîchir.\n" + reasons.joined(separator: "\n")
             return
         }
         
@@ -528,6 +576,39 @@ final class AutoRefreshViewModel: ObservableObject
             self.isTesting = false
             self.message = "Échec : \(error.localizedDescription)"
         }
+    }
+    
+    func diagnosticReport() -> String
+    {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        
+        var lines: [String] = []
+        lines.append("SideStore auto-refresh — " + formatter.string(from: Date()))
+        lines.append("Refresh en arrière-plan : \(self.isEnabled ? "activé" : "désactivé") · intervalle : \(self.intervalDays) j")
+        lines.append("App limit désactivée : \(UserDefaults.standard.isAppLimitDisabled) · limite : \(UserDefaults.standard.activeAppsLimit.map { "\($0)" } ?? "aucune")")
+        lines.append("")
+        lines.append("Conditions :")
+        for check in self.checks
+        {
+            lines.append("- [\(check.status)] \(check.title) : \(check.detail)")
+        }
+        lines.append("")
+        lines.append("Apps :")
+        for app in self.apps
+        {
+            lines.append("- \(app.name) (\(app.bundleIdentifier)) actif=\(app.isActive) refresh=\(formatter.string(from: app.refreshedDate)) expire=\(formatter.string(from: app.expirationDate))")
+            lines.append("  → " + (app.exclusionReason ?? "sera rafraîchie au prochain réveil"))
+        }
+        lines.append("")
+        lines.append("Historique :")
+        for attempt in self.attempts.prefix(10)
+        {
+            let state = attempt.isSuccess ? "succès" : (attempt.isNothingToDo ? "rien à faire" : "échec")
+            lines.append("- " + formatter.string(from: attempt.date) + " " + state + (attempt.errorDescription.map { " : \($0)" } ?? ""))
+        }
+        return lines.joined(separator: "\n")
     }
     
     func setMirrorFolder(_ url: URL)
@@ -666,10 +747,11 @@ struct AutoRefreshView: View
                 }
             }
             
-            SwiftUI.Section(header: Text("Apps")) {
+            SwiftUI.Section(header: Text("Apps"),
+                            footer: Text("Sous chaque app : pourquoi elle sera ou ne sera pas rafraîchie au prochain réveil d'iOS.")) {
                 if viewModel.apps.isEmpty
                 {
-                    Text("Aucune app active")
+                    Text("Aucune app installée par SideStore")
                         .foregroundColor(.secondary)
                 }
                 
@@ -685,7 +767,17 @@ struct AutoRefreshView: View
                                     .font(.caption)
                                     .foregroundColor(.orange)
                             }
+                            else if !app.isActive
+                            {
+                                Text("Inactive")
+                                    .font(.caption)
+                                    .foregroundColor(.red)
+                            }
                         }
+                        
+                        Text(app.exclusionReason ?? "Sera rafraîchie au prochain réveil par iOS.")
+                            .font(.caption)
+                            .foregroundColor(app.isActive ? (app.isDue ? Color.green : Color.secondary) : Color.red)
                         
                         Text("Dernier refresh : " + Self.dateFormatter.string(from: app.refreshedDate))
                             .font(.caption)
@@ -713,22 +805,27 @@ struct AutoRefreshView: View
                 ForEach(viewModel.attempts) { attempt in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Image(systemName: attempt.isSuccess ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                .foregroundColor(attempt.isSuccess ? .green : .red)
-                            Text(attempt.isSuccess ? "Succès" : "Échec")
+                            Image(systemName: attempt.isSuccess ? "checkmark.circle.fill" : (attempt.isNothingToDo ? "moon.zzz.fill" : "xmark.octagon.fill"))
+                                .foregroundColor(attempt.isSuccess ? Color.green : (attempt.isNothingToDo ? Color.secondary : Color.red))
+                            Text(attempt.isSuccess ? "Succès" : (attempt.isNothingToDo ? "Rien à rafraîchir" : "Échec"))
                             Spacer()
                             Text(Self.dateFormatter.string(from: attempt.date))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                         
-                        if let errorDescription = attempt.errorDescription
+                        if let errorDescription = attempt.errorDescription, !attempt.isNothingToDo
                         {
                             Text(errorDescription)
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                     }
+                }
+                
+                SwiftUI.Button("Copier le diagnostic complet") {
+                    UIPasteboard.general.string = viewModel.diagnosticReport()
+                    viewModel.message = "Diagnostic copié : collez-le dans le chat."
                 }
             }
             
