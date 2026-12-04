@@ -60,8 +60,9 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
                 guard let installedApp = self.context.installedApp else {
                     throw OperationError.invalidParameters("VerifyCertificateOperation: installedApp is missing in context.")
                 }
-                guard let lastSigningCert = CertificateManager.shared.getSigningCertificate(for: installedApp) else {
-                    throw OperationError.invalidParameters("Could not locate signing certificate for '\(appName)'.")
+                guard let lastSigningCert = CertificateManager.shared.getSigningCertificate(for: installedApp)
+                        ?? self.recoverSigningCertificate(for: installedApp, portalCertificateSerials: portalCertificateSerials) else {
+                    throw OperationError.invalidParameters("Could not locate signing certificate for '\(appName)' (\(bundleID)).")
                 }
                 
                 let result = await validateCertificate(lastSigningCert, portalCertificateSerials: portalCertificateSerials, signingCertificateSerial: signingCertificateSerial)
@@ -90,6 +91,38 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
             await self.persistStateIfChanged(bundleID: bundleID, status: finalStatus, initialStatus: initialStatus)
             throw error
         }
+    }
+
+    /// Apps installed before signing certificates were cached in the App Group have no cached certificate,
+    /// which made every refresh fail. Recover it from the app's stored binary (if it was signed by one of our
+    /// portal certificates) or fall back to the active certificate, then cache it so the next refresh is direct.
+    private func recoverSigningCertificate(for installedApp: InstalledApp, portalCertificateSerials: Set<String>) -> ALTX509Certificate? {
+        var recovered: ALTX509Certificate?
+        var fileURL: URL?
+        var certURL: URL?
+        installedApp.managedObjectContext?.performAndWait {
+            fileURL = installedApp.fileURL
+            certURL = installedApp.signingCertificateURL
+        }
+        
+        if let fileURL, let binaryCert = CertificateManager.shared.getSigningCertificate(at: fileURL),
+           portalCertificateSerials.contains(binaryCert.serialNumber) {
+            debugLog("[VerifyCertificateOperation] recoverSigningCertificate: using certificate from stored app binary (serial: \(binaryCert.serialNumber)).")
+            recovered = binaryCert
+        } else if let active = self.context.activeSigningCertificate?.x509 {
+            debugLog("[VerifyCertificateOperation] recoverSigningCertificate: no usable cached/binary certificate, falling back to active certificate (serial: \(active.serialNumber)).")
+            recovered = active
+        }
+        
+        if let recovered, let certURL, let data = recovered.data {
+            do {
+                try FileManager.default.createDirectory(at: certURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
+                try data.write(to: certURL, options: .atomic)
+            } catch {
+                debugLog("[VerifyCertificateOperation] recoverSigningCertificate: failed to cache recovered certificate: \(error)")
+            }
+        }
+        return recovered
     }
 
     private func validateCertificate(_ certificate: ALTX509Certificate,
