@@ -35,6 +35,10 @@ private let ReceivedApplicationState: @convention(c) (CFNotificationCenter?, Uns
 final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationContext, [String: Result<InstalledApp, Error>]>, @unchecked Sendable {
     let installedApps: [InstalledApp]
     
+    // Callers fetch the apps in a short-lived local context; managed objects don't retain their context,
+    // so without this the apps turn into empty faults (bundle ID "") once the caller returns.
+    private let installedAppsContext: NSManagedObjectContext?
+    
     var presentsFinishedNotification: Bool = true
     var ignoresServerNotFoundError: Bool = true
     
@@ -43,6 +47,7 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
     
     init(installedApps: [InstalledApp], context: OperationContext) throws {
         self.installedApps = installedApps
+        self.installedAppsContext = installedApps.first?.managedObjectContext
         try super.init(context: context)
     }
     
